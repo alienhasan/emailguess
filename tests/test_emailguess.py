@@ -768,5 +768,154 @@ class TestCli(LocalSmtpTestCase):
         self.assertEqual(out.count("(Catch-All)"), 40)  # 4 targets x 10 candidates
 
 
+# =========================================================================== #
+# 7. Transport diagnostics (port-25 egress block reporting)
+# =========================================================================== #
+class TestTransportDiagnosis(LocalSmtpTestCase):
+    def setUp(self):
+        super().setUp()
+        emailguess._egress_cache.clear()
+        emailguess._mx_failures.clear()
+        self._canary = (emailguess.EGRESS_CANARY_HOST,
+                        emailguess.EGRESS_CANARY_PORT,
+                        emailguess.EGRESS_CANARY_TIMEOUT)
+
+    def tearDown(self):
+        (emailguess.EGRESS_CANARY_HOST,
+         emailguess.EGRESS_CANARY_PORT,
+         emailguess.EGRESS_CANARY_TIMEOUT) = self._canary
+        emailguess._egress_cache.clear()
+        emailguess._mx_failures.clear()
+        super().tearDown()
+
+    def _use_canary(self, host, port, timeout=1):
+        emailguess.EGRESS_CANARY_HOST = host
+        emailguess.EGRESS_CANARY_PORT = port
+        emailguess.EGRESS_CANARY_TIMEOUT = timeout
+
+    def test_check_egress_reachable_and_unreachable(self):
+        server = self.serve(rcpt_rule=lambda a: 250)
+        ok, detail = emailguess.check_egress(host="127.0.0.1", port=server.port, timeout=2)
+        self.assertTrue(ok)
+        self.assertIn("reachable", detail)
+
+        closed = free_port()
+        ok, detail = emailguess.check_egress(host="127.0.0.1", port=closed, timeout=1)
+        self.assertFalse(ok)
+        self.assertIn("failed", detail)
+
+    def test_blocked_egress_is_explained_without_inventing_verdicts(self):
+        closed = free_port()
+        self.point_at(["127.0.0.3"], closed, timeout=1, retries=0)   # MX unreachable
+        self._use_canary("127.0.0.1", closed)
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = emailguess.main(["Yotam Cohen/joindaisy.test"])
+        self.assertEqual(code, 0)
+
+        stdout, stderr = out.getvalue(), err.getvalue()
+        self.assertIn("Connection Failed", stdout)
+        self.assertNotIn("OK [", stdout)                    # nothing promoted to Valid
+        self.assertIn("VALID (0):", stdout)
+        self.assertIn("SMTP TRANSPORT DIAGNOSIS", stderr)
+        self.assertIn("Egress canary FAILED", stderr)
+        self.assertIn("blocking", stderr)
+        self.assertIn("joindaisy.test", stderr)
+        self.assertIn("127.0.0.3", stderr)
+
+    def test_working_egress_blames_the_mx_not_the_network(self):
+        canary_server = self.serve(rcpt_rule=lambda a: 250)
+        self._use_canary("127.0.0.1", canary_server.port)
+        closed = free_port()
+        self.point_at(["127.0.0.3"], closed, timeout=1, retries=0)
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            emailguess.main(["Yotam Cohen/joindaisy.test"])
+        stderr = err.getvalue()
+        self.assertIn("Egress canary OK", stderr)
+        self.assertNotIn("blocking", stderr)
+        self.assertIn("did not answer", stderr)
+
+    def test_no_diagnosis_when_there_is_no_transport_failure(self):
+        server = self.serve(rcpt_rule=lambda a: 250)
+        self.point_at(["127.0.0.1"], server.port)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            emailguess.main(["Yotam Cohen/ok.test"])
+        self.assertNotIn("SMTP TRANSPORT DIAGNOSIS", err.getvalue())
+
+    def test_helo_ignores_placeholder_fqdns(self):
+        original = emailguess.socket.getfqdn
+        try:
+            emailguess.socket.getfqdn = lambda *a, **k: "HASAN.localdomain"
+            self.assertEqual(emailguess._default_helo_hostname(),
+                             emailguess.FALLBACK_HELO_HOSTNAME)
+            emailguess.socket.getfqdn = lambda *a, **k: "localhost"
+            self.assertEqual(emailguess._default_helo_hostname(),
+                             emailguess.FALLBACK_HELO_HOSTNAME)
+            emailguess.socket.getfqdn = lambda *a, **k: "mail.acme-example.com"
+            self.assertEqual(emailguess._default_helo_hostname(), "mail.acme-example.com")
+        finally:
+            emailguess.socket.getfqdn = original
+
+
+class TestEgressTool(LocalSmtpTestCase):
+    @classmethod
+    def setUpClass(cls):
+        tools_dir = os.path.join(ROOT, "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import check_egress as tool
+        cls.tool = tool
+
+    def setUp(self):
+        super().setUp()
+        self._tool_ports = self.tool.REFERENCE_PORTS
+        self.tool.REFERENCE_PORTS = ()          # keep the test fast
+        self._canary = (emailguess.EGRESS_CANARY_HOST,
+                        emailguess.EGRESS_CANARY_PORT,
+                        emailguess.EGRESS_CANARY_TIMEOUT)
+        emailguess._egress_cache.clear()
+
+    def tearDown(self):
+        self.tool.REFERENCE_PORTS = self._tool_ports
+        (emailguess.EGRESS_CANARY_HOST,
+         emailguess.EGRESS_CANARY_PORT,
+         emailguess.EGRESS_CANARY_TIMEOUT) = self._canary
+        emailguess._egress_cache.clear()
+        super().tearDown()
+
+    def test_reports_working_egress_and_session(self):
+        server = self.serve(rcpt_rule=lambda a: 550 if a.startswith("verify-") else 250)
+        self.point_at(["127.0.0.1"], server.port)
+        emailguess.EGRESS_CANARY_HOST = "127.0.0.1"
+        emailguess.EGRESS_CANARY_PORT = server.port
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = self.tool.check("joindaisy.test")
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("SMTP session -> OK", text)
+        self.assertIn("VERDICT: SMTP egress works", text)
+        self.assertEqual(server.rcpt_log, [])       # diagnostic never sends RCPT
+
+    def test_reports_blocked_egress(self):
+        closed = free_port()
+        self.point_at(["127.0.0.3"], closed, timeout=1, retries=0)
+        emailguess.EGRESS_CANARY_HOST = "127.0.0.1"
+        emailguess.EGRESS_CANARY_PORT = closed
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = self.tool.check("joindaisy.test")
+        text = out.getvalue()
+        self.assertEqual(code, 2)
+        self.assertIn("TCP -> FAIL", text)
+        self.assertIn("VERDICT: outbound TCP/25 is blocked", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -116,8 +116,9 @@ themselves run in `ThreadPoolExecutor(max_workers=min(len(entries), 10))` and ea
 printed as soon as its future completes.
 
 **HELO identity.** `HELO_HOSTNAME` is `socket.getfqdn()` when that is a real FQDN, otherwise
-`mail.example.com` (`FALLBACK_HELO_HOSTNAME`); never `localhost`, never empty, because many
-servers reject a bare or local HELO. Reassign `emailguess.HELO_HOSTNAME` before a run if you
+`mail.example.com` (`FALLBACK_HELO_HOSTNAME`). Placeholder zones (`.localdomain`, `.local`,
+`.localhost`, `.internal`, bare hostnames, `localhost`, loopback) count as unusable because
+strict MTAs reject them; the name is never empty. Many servers reject a bare or local HELO. Reassign `emailguess.HELO_HOSTNAME` before a run if you
 want a specific identity. `MAIL FROM` is `test@example.com` (`MAIL_FROM`).
 
 **Caching and thread safety.** `_mx_cache` and `_catchall_cache` are module-level dicts guarded
@@ -125,10 +126,55 @@ by `_cache_lock` on both read and write; negative MX results are cached as `[]`;
 semaphores and per-domain probe locks are guarded by `_sem_lock`. Syntax-invalid candidates
 never reach DNS or SMTP, and a cached catch-all domain opens no SMTP session at all.
 
+## Troubleshooting: every candidate is `Connection Failed`
+
+If a run ends with `SUCCESS: 0 valid email(s)` and every candidate is `Connection Failed`, the
+tool could not open an SMTP session at all. That is a network/transport problem, not a mailbox
+verdict — nothing was learned about the addresses. Confirm with:
+
+```bash
+python tools/check_egress.py joindaisy.com
+```
+
+It resolves the MX records, TCP-connects to each MX on port 25 (and shows 587/465 for
+reference), opens a real SMTP session (`EHLO/HELO` + `MAIL FROM`) and runs the egress canary.
+It never sends `RCPT TO`, so it probes no mailbox. Exit code `0` means egress works, `2` means
+outbound TCP/25 is blocked on this host.
+
+Typical blocked-host output:
+
+```
+Domain: joindaisy.com
+  MX records (preference order): aspmx.l.google.com, alt1.aspmx.l.google.com, ...
+  aspmx.l.google.com:25 TCP -> FAIL (TimeoutError: timed out after 4001 ms)
+  Egress canary: FAILED (TCP gmail-smtp-in.l.google.com:25 failed: ...)
+VERDICT: outbound TCP/25 is blocked on this host, so SMTP verification is
+         impossible here. Run emailguess on a host/network with port 25 egress
+         (e.g. a VPS), or ask the provider/ISP to unblock port 25.
+```
+
+The run itself also prints an `SMTP TRANSPORT DIAGNOSIS` block on stderr whenever candidates end
+as `Connection Failed`, listing each MX and its error plus the egress-canary result, so
+"could not connect" is never confused with "address does not exist". Verdicts are never changed
+by the diagnosis: `Connection Failed` stays `Connection Failed`.
+
+Why this happens: most consumer ISPs and many cloud providers (and sandboxes/CI) drop outbound
+TCP/25 to stop spam. DNS still resolves, ports 443/587/465 may work for other services, only
+port 25 is filtered. The server is not at fault and neither is the code.
+
+What to do:
+
+1. Run the same command on a host with TCP/25 egress (a small VPS is the usual answer) and
+   `git clone` + `bash setup.sh` there.
+2. Or ask the provider/ISP to unblock port 25 for the machine (many VPS providers have a
+   "unblock SMTP" form or require a support ticket).
+3. Do **not** expect the tool to fall back to MX-only or syntax-only answers: by design there is
+   no path that reports `Valid` without an SMTP `RCPT TO` reply.
+
 ## Testing
 
 ```bash
-python tests/test_emailguess.py -v        # 40 tests: unit + real SMTP over loopback
+python tests/test_emailguess.py -v        # 47 tests: unit + real SMTP over loopback
 python tests/demo_local_smtp.py           # offline demo of the full output format
 ```
 
@@ -138,8 +184,10 @@ code taxonomy, and every SMTP verdict path against a small loopback SMTP server
 (cached, never `Valid`, one probe per domain even with parallel targets), 451 greylisting,
 4xx catch-all probes, multi-MX fallback (4xx and connection failure) versus 5xx finality, MAIL
 FROM and HELO rejection, mid-batch disconnects, 421, connection-error retries, the per-MX
-semaphore cap, concurrent completion order and the output/summary format. Only DNS is
-redirected in those tests (loopback cannot be an MX) - the SMTP conversation is real.
+semaphore cap, concurrent completion order and the output/summary format. It also covers the
+transport diagnostics (blocked-egress notice, working-egress notice, no notice on success), the
+HELO placeholder fallback, and `tools/check_egress.py`. Only DNS is redirected in those tests
+(loopback cannot be an MX) - the SMTP conversation is real.
 
 ## Caveats
 
@@ -153,8 +201,10 @@ redirected in those tests (loopback cannot be an MX) - the SMTP conversation is 
   block `example.com`. That is a transport error: the result is `Connection Failed`, not
   `Invalid Mailbox`. Change `MAIL_FROM` to an address on a domain you control for strict servers.
 * **Port 25 egress is often blocked** (residential ISPs, cloud VMs, sandboxes). Symptom: DNS
-  MX lookups succeed but every candidate ends `Connection Failed`. The tool reports that
-  honestly and never promotes an unverified address to `Valid`.
+  MX lookups succeed but every candidate ends `Connection Failed`. Run
+  `python tools/check_egress.py <domain>` to confirm, then run the tool from a host that allows
+  outbound TCP/25. The tool reports the failure honestly and never promotes an unverified
+  address to `Valid`.
 * **Active email probing** sends unsolicited SMTP traffic to third-party mail servers. Use it
   only on domains and addresses you own or are explicitly authorized to test, and respect the
   target's policies and local law.
@@ -165,14 +215,16 @@ redirected in those tests (loopback cannot be an MX) - the SMTP conversation is 
 
 ```
 emailguess/
-├── emailguess.py                  # entire tool: CLI, DNS, SMTP engine, reporting
+├── emailguess.py                  # entire tool: CLI, DNS, SMTP engine, reporting, diagnostics
 ├── requirements.txt               # dnspython
 ├── README.md
 ├── .gitignore
 ├── setup.sh                       # venv + deps + installs the SMTP-verification skill
 ├── skill/SMTP-verification/
 │   └── SKILL.md                   # Hermes skill: architecture, commands, pitfalls
+├── tools/
+│   └── check_egress.py            # diagnose TCP/25 egress: is this host allowed to probe?
 └── tests/
-    ├── test_emailguess.py         # 40 unit + real-SMTP tests
+    ├── test_emailguess.py         # 47 unit + real-SMTP tests
     └── demo_local_smtp.py         # offline demo against local test servers
 ```

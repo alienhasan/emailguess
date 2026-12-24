@@ -1,7 +1,7 @@
 ---
 name: SMTP-verification
 description: "Guess and SMTP-verify work emails via RCPT probing."
-version: 1.0.0
+version: 1.1.0
 author: alienhasan
 license: MIT
 platforms: [linux, macos, windows]
@@ -33,8 +33,9 @@ emailguess/
 ├── setup.sh                       # venv + deps + installs this skill
 ├── skill/SMTP-verification/       # source of this skill (copied by setup.sh)
 │   └── SKILL.md
+├── tools/check_egress.py          # is TCP/25 egress open on this host? (diagnostic)
 └── tests/
-    ├── test_emailguess.py         # 40 unit + real-SMTP tests (local SMTP server)
+    ├── test_emailguess.py         # 47 unit + real-SMTP tests (local SMTP server)
     └── demo_local_smtp.py         # offline demo of the output format
 ```
 
@@ -57,7 +58,8 @@ Default install locations: repo at `~/emailguess`, skill at
    probe (`verify-<12 hex>@domain`) per domain, then `RCPT TO` for every pending candidate
    **on that same connection**. No per-address connections.
 5. **`process_target` / `run` / `main`** — targets run in `ThreadPoolExecutor(max_workers=min(n, 10))`,
-   blocks print as futures complete (guarded by a print lock), then one `FINAL SUMMARY`.
+   blocks print as futures complete (guarded by a print lock), then one `FINAL SUMMARY` and, if
+   any candidate ended `Connection Failed`, an `SMTP TRANSPORT DIAGNOSIS` block on stderr.
 
 ### Session and verdict rules
 
@@ -74,7 +76,11 @@ Default install locations: repo at `~/emailguess`, skill at
 - **Per-MX politeness** — `threading.Semaphore(MAX_CONNECTIONS_PER_MX = 2)` per MX host, so one
   MX never sees more than 2 concurrent sessions (prevents greylisting / false negatives).
 - **HELO identity** — `socket.getfqdn()` when it is a real FQDN, else `mail.example.com`
-  (`FALLBACK_HELO_HOSTNAME`); never `localhost`, never empty.
+  (`FALLBACK_HELO_HOSTNAME`); placeholder zones (`.localdomain`, `.local`, `.localhost`,
+  `.internal`), `localhost` and bare hostnames fall back; never empty.
+- **Transport diagnosis** — `_mx_failures` records each MX connect/EHLO/MAIL FROM error and
+  `check_egress()` TCP-connects to a canary MX (`gmail-smtp-in.l.google.com:25`); both explain
+  `Connection Failed` on stderr and never alter a verdict.
 - Cache state: `_mx_cache`, `_catchall_cache` (both under `_cache_lock`), `_mx_semaphores` (under `_sem_lock`).
 
 ### Status taxonomy
@@ -124,6 +130,9 @@ python emailguess.py "Test User/invalid..domain"
 
 # full test suite (unit + real SMTP against a local loopback server)
 python tests/test_emailguess.py -v
+
+# diagnose egress when everything is "Connection Failed"
+python tools/check_egress.py joindaisy.com      # exit 0 ok, 2 = TCP/25 blocked, 3 = MX down
 ```
 
 Output block per target, candidates in generation order:
@@ -150,11 +159,23 @@ Tests reassign `SMTP_PORT` / `resolve_mx` / caches on the module rather than edi
 
 ## Pitfalls and lessons
 
-- **Port 25 egress is often blocked** (residential ISPs, cloud VMs, sandboxes). Symptom: every
-  candidate is `Connection Failed` while DNS MX lookups succeed. Verify with
-  `python -c "import socket;socket.create_connection(('aspmx.l.google.com',25),5)"`. The tool
-  reports the failure honestly and never invents `Valid` — do not "fix" it by trusting MX or
-  syntax alone.
+- **Port 25 egress blocked = every candidate `Connection Failed`.** This is the #1 false alarm:
+  the tool looks broken but DNS works and the network quietly drops TCP/25. Confirmed on the
+  Hermes WSL host: `joindaisy.com` resolves to five Google MX hosts, and outbound 443/587/465
+  to other hosts connect fine, but every MX on :25 times out (IPv6 has no route -> `Errno 101`),
+  so all 10 candidates for `Yotam Cohen/joindaisy.com` end `Connection Failed` with 0 valid.
+  Nothing in the code can fix that: verification REQUIRES an SMTP `RCPT TO` reply, so the only
+  correct outputs are `Connection Failed`/`Unverified`, never `Valid`.
+  Diagnose, in order:
+  1. `python tools/check_egress.py joindaisy.com` — reads MX, TCP-probes :25 (+587/465), opens
+     a real EHLO/MAIL FROM session per MX, runs the canary. Exit 2 = blocked.
+  2. Read the `SMTP TRANSPORT DIAGNOSIS` block the CLI prints on stderr — it lists every MX with
+     its error and the canary result, and says whether the network or the MX is at fault.
+  3. Fix the environment, not the code: run on a host with TCP/25 egress (small VPS is the usual
+     answer: `git clone`, `bash setup.sh`, same command), or ask the provider/ISP to unblock
+     port 25 (VPS providers often have an "unblock SMTP" form).
+  Do NOT "fix" it by trusting MX or syntax alone, by probing :587/:465, or by adding a
+  dry-run/Verifier-API path — all of those are forbidden and would produce false `Valid`s.
 - **Catch-all domains** make SMTP verdicts meaningless; they are detected once per domain and
   every candidate is `Catch-All`. Never treat `Catch-All` as a valid address.
 - **Greylisting / rate limits** surface as `Greylisted` or `Unverified` — retry later instead of
@@ -169,7 +190,10 @@ Tests reassign `SMTP_PORT` / `resolve_mx` / caches on the module rather than edi
   `unknown` → `Unverified`; `550–554` only are `Invalid Mailbox`.
 - **Testing without port 25**: use `tests/test_emailguess.py`'s `MiniSmtpServer` on loopback and
   point `SMTP_PORT` + `resolve_mx` at it; that is the only sanctioned way to get real SMTP
-  verdicts offline. Never add a dry-run flag to the CLI.
+  verdicts offline. Never add a dry-run flag to the CLI. `HERMES` note: this WSL host has no
+  TCP/25 egress, so a live `Yotam Cohen/joindaisy.com` run here can only ever say
+  `Connection Failed` — prove correctness on loopback (47 tests) and prove the network cause with
+  `tools/check_egress.py`, then report both facts.
 - **Authorization**: active RCPT probing is unsolicited mail infrastructure probing. Only run it
   against domains you own or are expressly allowed to test.
 
@@ -182,3 +206,6 @@ Tests reassign `SMTP_PORT` / `resolve_mx` / caches on the module rather than edi
 - [x] per-MX semaphore (2) and `ThreadPoolExecutor(max_workers=min(n, 10))`
 - [x] no `--no-smtp`, dry-run, mock or fake-SMTP path anywhere in `emailguess.py`
 - [x] syntax-invalid candidates never touch DNS or SMTP
+- [x] `Connection Failed` is explained on stderr (per-MX errors + egress canary), never upgraded
+- [x] `tools/check_egress.py` separates "network blocks TCP/25" from "MX did not answer"
+- [x] `python tests/test_emailguess.py` → 47 tests OK

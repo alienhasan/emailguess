@@ -52,8 +52,10 @@ ACCEPTED_CODES = (250, 251, 252)
 REJECTED_CODES = (550, 551, 552, 553, 554)
 TEMP_CODE_RANGE = (450, 459)     # inclusive; anything else is "unknown" -> Unverified
 
-# Fallback HELO name when the local FQDN is unusable (bare hostname, localhost, loopback).
+# Fallback HELO name when the local FQDN is unusable (bare hostname, localhost, loopback,
+# mDNS/placeholder zones).  Reassign HELO_HOSTNAME before a run to use a real FQDN of your own.
 FALLBACK_HELO_HOSTNAME = "mail.example.com"
+UNUSABLE_HELO_SUFFIXES = (".localdomain", ".local", ".localhost", ".internal")
 
 
 def _default_helo_hostname() -> str:
@@ -68,6 +70,7 @@ def _default_helo_hostname() -> str:
         and "." in fqdn
         and fqdn.lower() not in ("localhost", "localhost.localdomain")
         and not fqdn.startswith("127.")
+        and not fqdn.lower().endswith(UNUSABLE_HELO_SUFFIXES)
     ):
         return fqdn
     return FALLBACK_HELO_HOSTNAME
@@ -76,6 +79,12 @@ def _default_helo_hostname() -> str:
 # HELO/EHLO identity.  Never "localhost" and never empty: many servers reject that.  Importers
 # may reassign this before calling run()/main() to use a different identity.
 HELO_HOSTNAME = _default_helo_hostname()
+
+# Diagnostic canary: a TCP connect to a well-known public MX on port 25 tells us whether this
+# host has SMTP egress at all.  It is only used to EXPLAIN transport failures, never as a verdict.
+EGRESS_CANARY_HOST = "gmail-smtp-in.l.google.com"
+EGRESS_CANARY_PORT = 25
+EGRESS_CANARY_TIMEOUT = 3
 
 # --------------------------------------------------------------------------- #
 # Status taxonomy - every candidate ends in exactly one of these
@@ -106,6 +115,10 @@ _cache_lock = threading.Lock()              # guards BOTH caches on read and wri
 _mx_semaphores: dict[str, threading.Semaphore] = {}   # mx host -> semaphore
 _domain_probe_locks: dict[str, threading.Lock] = {}   # domain -> catch-all probe lock
 _sem_lock = threading.Lock()
+
+# Diagnostics (never verdicts): why transport failed, per domain/MX, and the egress canary.
+_mx_failures: dict[str, dict[str, str]] = {}        # domain -> {mx host: error text}
+_egress_cache: dict[str, tuple[bool, str]] = {}      # "host:port" -> (reachable, detail)
 
 _print_lock = threading.Lock()              # keeps target reports from interleaving
 
@@ -384,6 +397,9 @@ def verify_batch_smtp(domain: str, mx_hosts: list[str], candidates: list[str],
                                                 retries=retries)
                 if session is None:
                     # Transport failure: not a mailbox verdict for anybody, try the next MX.
+                    # Keep the reason for the diagnostic report at the end of the run.
+                    with _cache_lock:
+                        _mx_failures.setdefault(domain, {})[mx_host] = _error or "connect failed"
                     for email in pending:
                         inconclusive[email].add("connfail")
                     continue
@@ -572,7 +588,72 @@ def print_final_summary(rows: list[tuple[str, str, str, str]]) -> None:
 
 
 # =========================================================================== #
-# 8. CLI
+# 8. Transport diagnostics (explains failures; never changes a verdict)
+# =========================================================================== #
+def check_egress(host=None, port=None, timeout=None) -> tuple[bool, str]:
+    """TCP-connect to a well-known MX to test whether this host has SMTP egress at all.
+
+    Returns (reachable, detail).  Diagnostic only: this result never marks a candidate Valid,
+    Invalid or anything else, and it never replaces a real RCPT TO exchange.  Cached per process.
+    """
+    host = EGRESS_CANARY_HOST if host is None else host
+    port = EGRESS_CANARY_PORT if port is None else port
+    timeout = EGRESS_CANARY_TIMEOUT if timeout is None else timeout
+    key = f"{host}:{port}"
+    with _cache_lock:
+        if key in _egress_cache:
+            return _egress_cache[key]
+
+    started = time.time()
+    try:
+        connection = socket.create_connection((host, port), timeout=timeout)
+        connection.close()
+        result = (True, f"TCP {host}:{port} reachable in {time.time() - started:.1f}s")
+    except OSError as exc:
+        result = (False, f"TCP {host}:{port} failed: {type(exc).__name__}: {exc}")
+    with _cache_lock:
+        _egress_cache[key] = result
+    return result
+
+
+def report_transport_diagnosis(rows) -> None:
+    """Explain on stderr why candidates ended as Connection Failed.  Verdicts are unchanged.
+
+    Separates two very different situations: "this network blocks outbound TCP/25" (nothing can
+    be verified here, run elsewhere) from "this domain's MX hosts did not answer" (retry later).
+    """
+    failed = [row for row in rows if row[3] == STATUS_CONNECTION_FAILED]
+    if not failed:
+        return
+
+    domains = sorted({row[1] for row in failed})
+    with _cache_lock:
+        failures = {domain: dict(_mx_failures.get(domain, {})) for domain in domains}
+
+    lines = ["", "SMTP TRANSPORT DIAGNOSIS (stderr only - the verdicts above are unchanged):"]
+    for domain in domains:
+        lines.append(f"  {domain}: no SMTP session could be opened to any MX host")
+        for mx_host, error in failures.get(domain, {}).items():
+            lines.append(f"    - {mx_host}: {error}")
+
+    reachable, detail = check_egress()
+    if reachable:
+        lines.append(f"  Egress canary OK: {detail}")
+        lines.append("  -> SMTP egress works, but this domain's MX hosts did not answer (server down,")
+        lines.append("     geo-blocked, or silently dropping this IP). Retry later or from another host.")
+    else:
+        lines.append(f"  Egress canary FAILED: {detail}")
+        lines.append("  -> This host cannot open TCP/25 to any mail server, so the network is blocking")
+        lines.append("     SMTP egress. No SMTP verification is possible here: the candidates above are")
+        lines.append("     'Connection Failed', which does NOT mean the addresses are bad.")
+        lines.append("  -> Fix: run emailguess from a host/network that allows outbound TCP/25 (a VPS,")
+        lines.append("     or ask the provider to unblock port 25), then re-run the same command.")
+    with _print_lock:
+        print("\n".join(lines), file=sys.stderr, flush=True)
+
+
+# =========================================================================== #
+# 9. CLI
 # =========================================================================== #
 USAGE = 'Usage: python emailguess.py "<name>/<domain>, <name>/<domain>, ..."'
 
@@ -604,6 +685,8 @@ def run(entries: list[tuple[str, str]]) -> list[tuple[str, str, str, str]]:
     """Verify every target concurrently, printing each block as it finishes."""
     collected: dict[int, list[tuple[str, str, str, str]]] = {}
     workers = max(1, min(len(entries), MAX_WORKERS))
+    with _cache_lock:
+        _mx_failures.clear()
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
@@ -626,6 +709,7 @@ def run(entries: list[tuple[str, str]]) -> list[tuple[str, str, str, str]]:
 
     rows = [row for index in sorted(collected) for row in collected[index]]
     print_final_summary(rows)
+    report_transport_diagnosis(rows)
     return rows
 
 
