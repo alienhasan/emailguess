@@ -33,7 +33,9 @@ emailguess/
 ├── setup.sh                       # venv + deps + installs this skill
 ├── skill/SMTP-verification/       # source of this skill (copied by setup.sh)
 │   └── SKILL.md
-└── tests/test_emailguess.py       # unit + real-SMTP tests (local SMTP server)
+└── tests/
+    ├── test_emailguess.py         # 40 unit + real-SMTP tests (local SMTP server)
+    └── demo_local_smtp.py         # offline demo of the output format
 ```
 
 Default install locations: repo at `~/emailguess`, skill at
@@ -155,15 +157,16 @@ Tests reassign `SMTP_PORT` / `resolve_mx` / caches on the module rather than edi
   syntax alone.
 - **Catch-all domains** make SMTP verdicts meaningless; they are detected once per domain and
   every candidate is `Catch-All`. Never treat `Catch-All` as a valid address.
-- **Greylisting / rate limits** surface as `Greylisted` or `Unverified` — retry later, do not
-  lower `MAX_CONNECTIONS_PER_MX`-defying parallelism.
+- **Greylisting / rate limits** surface as `Greylisted` or `Unverified` — retry later instead of
+  raising `MAX_CONNECTIONS_PER_MX` to force verdicts out of a rate-limiting server.
 - **`test@example.com` as MAIL FROM** is rejected by some servers (SPF/HELO policy); that is a
   transport error (`Connection Failed`), not `Invalid Mailbox`. Change `MAIL_FROM` to a domain
   you control when probing strict servers.
 - **A 5xx catch-all probe** marks the domain non-catch-all and is cached domain-wide, so later
   MX hosts skip the probe. A **4xx probe** is inconclusive and deliberately not cached.
-- **Don't add `280`/`2xx`-alias shortcuts**: only `250/251/252` mean accepted; everything else is
-  `unknown` → `Unverified`.
+- **Don't widen the accepted-code list**: only `250/251/252` mean accepted. Replies outside the
+  three lists (e.g. `500`, `503`, `530`, or 2xx/3xx codes other than 250/251/252) classify as
+  `unknown` → `Unverified`; `550–554` only are `Invalid Mailbox`.
 - **Testing without port 25**: use `tests/test_emailguess.py`'s `MiniSmtpServer` on loopback and
   point `SMTP_PORT` + `resolve_mx` at it; that is the only sanctioned way to get real SMTP
   verdicts offline. Never add a dry-run flag to the CLI.
